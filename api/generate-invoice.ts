@@ -1,6 +1,5 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { validateAndNormalizeAiResponse } from '../src/services/ai/invoiceSchema';
-import { getTodayIsoDate } from '../src/utils/invoiceCalculations';
 
 const requestBodySchema = z.object({
   prompt: z
@@ -8,6 +7,42 @@ const requestBodySchema = z.object({
     .trim()
     .min(3, 'Please describe the work you want to invoice.')
     .max(2000, 'Prompt must be 2000 characters or fewer.'),
+});
+
+const aiLineItemSchema = z.object({
+  description: z.string().trim().min(1, 'Line item description is required'),
+  quantity: z.number().finite().positive('Quantity must be greater than 0'),
+  unitPrice: z.number().finite().nonnegative('Unit price must be 0 or greater'),
+  total: z.number().finite().nonnegative().optional(),
+});
+
+const isoDateRegex = /^\d{4}-\d{2}-\d{2}$/;
+
+const aiInvoiceResponseSchema = z.object({
+  clientName: z.string().trim().min(1).nullable(),
+  clientEmail: z.string().trim().min(1).nullable().optional().default(null),
+  clientCompany: z.string().trim().min(1).nullable().optional().default(null),
+  clientAddress: z.string().trim().min(1).nullable().optional().default(null),
+  issueDate: z
+    .string()
+    .regex(isoDateRegex, 'issueDate must be YYYY-MM-DD')
+    .nullable()
+    .optional()
+    .default(null),
+  dueDate: z
+    .string()
+    .regex(isoDateRegex, 'dueDate must be YYYY-MM-DD')
+    .nullable()
+    .optional()
+    .default(null),
+  currency: z.enum(['USD', 'EUR']).nullable().optional().default(null),
+  items: z.array(aiLineItemSchema).min(1, 'At least one line item is required'),
+  subtotal: z.number().finite().nonnegative().optional(),
+  taxRate: z.number().finite().min(0).max(100).nullable().optional().default(null),
+  tax: z.number().finite().nonnegative().nullable().optional().default(null),
+  total: z.number().finite().nonnegative().optional(),
+  paymentTerms: z.string().trim().min(1).nullable().optional().default(null),
+  notes: z.string().trim().min(1).nullable().optional().default(null),
 });
 
 export interface ApiProxyResponse {
@@ -26,6 +61,67 @@ interface GeminiCandidateResponse {
   error?: {
     message?: string;
     status?: string;
+  };
+}
+
+function roundCurrency(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function getTodayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function validateAndNormalizeAiPayload(raw: unknown) {
+  const parsed = aiInvoiceResponseSchema.parse(raw);
+
+  const normalizedItems = parsed.items.map((item) => {
+    const quantity = roundCurrency(item.quantity);
+    const unitPrice = roundCurrency(item.unitPrice);
+    return {
+      description: item.description,
+      quantity,
+      unitPrice,
+      total: roundCurrency(quantity * unitPrice),
+    };
+  });
+
+  const subtotal = roundCurrency(
+    normalizedItems.reduce((sum, item) => sum + item.total, 0)
+  );
+  const taxRate =
+    parsed.taxRate !== null && parsed.taxRate > 0 ? roundCurrency(parsed.taxRate) : null;
+  const tax = taxRate !== null ? roundCurrency(subtotal * (taxRate / 100)) : null;
+  const total = roundCurrency(subtotal + (tax ?? 0));
+
+  const missingFields: string[] = [];
+  if (!parsed.clientName && !parsed.clientCompany) missingFields.push('Client name');
+  if (!parsed.clientEmail) missingFields.push('Client email');
+  if (!parsed.dueDate) missingFields.push('Due date');
+  if (!parsed.paymentTerms) missingFields.push('Payment terms');
+  if (!parsed.currency) missingFields.push('Currency');
+
+  return {
+    clientName: parsed.clientName,
+    clientEmail: parsed.clientEmail ?? null,
+    clientCompany: parsed.clientCompany ?? null,
+    clientAddress: parsed.clientAddress ?? null,
+    issueDate: parsed.issueDate ?? null,
+    dueDate: parsed.dueDate ?? null,
+    currency: parsed.currency ?? null,
+    items: normalizedItems,
+    subtotal,
+    taxRate,
+    tax,
+    total,
+    paymentTerms: parsed.paymentTerms ?? null,
+    notes: parsed.notes ?? null,
+    missingFields,
   };
 }
 
@@ -93,7 +189,8 @@ export async function handleGenerateInvoiceRequest(
   }
 
   const todayIso = getTodayIsoDate();
-  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent';
+  const endpoint =
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent';
 
   let geminiResponse: Response;
   try {
@@ -165,7 +262,7 @@ export async function handleGenerateInvoiceRequest(
 
   try {
     const parsedJson = JSON.parse(extractJsonText(candidateText)) as unknown;
-    const validatedDraft = validateAndNormalizeAiResponse(parsedJson);
+    const validatedDraft = validateAndNormalizeAiPayload(parsedJson);
     return {
       status: 200,
       body: {
@@ -177,41 +274,80 @@ export async function handleGenerateInvoiceRequest(
     return {
       status: 422,
       body: {
-        error: 'AI response did not match the expected invoice structure. Please refine your prompt and try again.',
+        error:
+          'AI response did not match the expected invoice structure. Please refine your prompt and try again.',
         code: 'VALIDATION_ERROR',
       },
     };
   }
 }
 
-interface VercelLikeRequest {
+type VercelRequest = IncomingMessage & {
   method?: string;
   body?: unknown;
-}
+};
 
-interface VercelLikeResponse {
-  status: (code: number) => VercelLikeResponse;
-  json: (body: unknown) => void;
-  setHeader: (name: string, value: string) => void;
-}
+type VercelResponse = ServerResponse & {
+  status?: (code: number) => VercelResponse;
+  json?: (body: unknown) => void;
+};
 
-export default async function handler(req: VercelLikeRequest, res: VercelLikeResponse): Promise<void> {
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
-    res.status(405).json({ error: 'Method not allowed. Use POST.', code: 'METHOD_NOT_ALLOWED' });
-    return;
-  }
-
-  let parsedBody: unknown = req.body;
-  if (typeof req.body === 'string') {
-    try {
-      parsedBody = JSON.parse(req.body);
-    } catch {
-      res.status(400).json({ error: 'Invalid JSON request body.', code: 'INVALID_REQUEST' });
+function sendJson(res: VercelResponse, statusCode: number, body: Record<string, unknown>): void {
+  if (typeof res.status === 'function') {
+    const withStatus = res.status(statusCode);
+    if (typeof withStatus?.json === 'function') {
+      withStatus.json(body);
       return;
     }
   }
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify(body));
+}
 
-  const result = await handleGenerateInvoiceRequest(parsedBody, process.env.GEMINI_API_KEY);
-  res.status(result.status).json(result.body);
+function readRawBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
+  try {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      sendJson(res, 405, { error: 'Method not allowed. Use POST.', code: 'METHOD_NOT_ALLOWED' });
+      return;
+    }
+
+    let parsedBody: unknown = req.body;
+    if (parsedBody === undefined) {
+      const raw = await readRawBody(req);
+      if (raw.trim().length > 0) {
+        try {
+          parsedBody = JSON.parse(raw);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body.', code: 'INVALID_REQUEST' });
+          return;
+        }
+      } else {
+        parsedBody = {};
+      }
+    } else if (typeof parsedBody === 'string') {
+      try {
+        parsedBody = JSON.parse(parsedBody);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON request body.', code: 'INVALID_REQUEST' });
+        return;
+      }
+    }
+
+    const result = await handleGenerateInvoiceRequest(parsedBody, process.env.GEMINI_API_KEY);
+    sendJson(res, result.status, result.body);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    sendJson(res, 500, { error: message, code: 'API_ERROR' });
+  }
 }

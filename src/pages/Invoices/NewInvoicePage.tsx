@@ -93,12 +93,14 @@ function hydrateInvoiceFromAiDraft(
   const dueDate = draft.dueDate ?? computeDueDate(issueDate, paymentTerms);
   const currency = draft.currency ?? defaultCurrency;
 
+  const resolvedClientLabel = draft.clientName ?? draft.clientCompany;
+
   // Try matching an existing client in directory by name or company
-  const matchedClient = draft.clientName
+  const matchedClient = resolvedClientLabel
     ? clients.find(
         (c) =>
-          c.company.toLowerCase() === draft.clientName?.toLowerCase() ||
-          c.name.toLowerCase() === draft.clientName?.toLowerCase()
+          c.company.toLowerCase() === resolvedClientLabel.toLowerCase() ||
+          c.name.toLowerCase() === resolvedClientLabel.toLowerCase()
       )
     : undefined;
 
@@ -116,7 +118,7 @@ function hydrateInvoiceFromAiDraft(
     id: createId('inv'),
     invoiceNumber,
     clientId: matchedClient?.id ?? null,
-    clientName: draft.clientName ?? '',
+    clientName: resolvedClientLabel ?? '',
     clientEmail: draft.clientEmail ?? matchedClient?.email ?? '',
     clientCompany: draft.clientCompany ?? matchedClient?.company ?? draft.clientName ?? '',
     clientAddress: draft.clientAddress ?? matchedClient?.address ?? '',
